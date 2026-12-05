@@ -4,6 +4,7 @@ import os
 import sys
 from datetime import datetime, timedelta
 import random
+import time
 
 TELEGRAM_TOKEN = os.environ.get('TELEGRAM_TOKEN')
 TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
@@ -50,23 +51,37 @@ def is_new_entry(song):
         return True
     return False
 
+def fetch_chart_with_retry(url, max_attempts=4):
+    """멜론 차트 HTML을 재시도(백오프)하며 가져온다. 성공 시 (songs, None), 실패 시 (None, 에러문자열)."""
+    last_error = "알 수 없는 오류"
+    session = requests.Session()
+    for attempt in range(1, max_attempts + 1):
+        headers = {
+            "User-Agent": get_random_user_agent(),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.7",
+            "Referer": "https://www.melon.com/",
+        }
+        try:
+            response = session.get(url, headers=headers, timeout=(10, 30))
+            response.raise_for_status()
+            soup = BeautifulSoup(response.text, 'html.parser')
+            songs = soup.select('tbody > tr')
+            if songs:
+                return songs, None
+            last_error = "테이블에서 곡 정보를 찾을 수 없음 (HTML 구조 변경 또는 차단 의심)"
+        except requests.exceptions.RequestException as e:
+            last_error = str(e)
+        print(f"[시도 {attempt}/{max_attempts}] 실패: {last_error}")
+        if attempt < max_attempts:
+            time.sleep(10 * attempt)  # 10초, 20초, 30초 대기 후 재시도
+    return None, last_error
+
 def crawl_melon_new_entries():
     url = "https://www.melon.com/chart/day/index.htm"
-    headers = {
-        "User-Agent": get_random_user_agent()
-    }
-
-    try:
-        response = requests.get(url, headers=headers, timeout=10)
-        response.raise_for_status()
-    except requests.exceptions.RequestException as e:
-        return [f"⚠️ 멜론 페이지 접근 실패: HTTP 요청 에러 발생\n상세: {e}"]
-
-    soup = BeautifulSoup(response.text, 'html.parser')
-    songs = soup.select('tbody > tr')
-
-    if not songs:
-        return ["⚠️ 크롤링 에러: 테이블에서 곡 정보를 찾을 수 없습니다. (HTML 구조 변경 또는 차단 의심)"]
+    songs, error = fetch_chart_with_retry(url)
+    if songs is None:
+        return None, error
 
     new_entries = []
 
@@ -89,10 +104,16 @@ def crawl_melon_new_entries():
             continue
 
     print(f"전체 {len(songs)}곡 중 신규 진입 {len(new_entries)}곡")
-    return new_entries
+    return new_entries, None
 
 if __name__ == "__main__":
-    new_songs = crawl_melon_new_entries()
+    new_songs, error = crawl_melon_new_entries()
+
+    if new_songs is None:
+        # 재시도까지 모두 실패: 실패 알림을 보내고 Actions를 빨간불로 표시
+        send_telegram_message(f"⚠️ 멜론 차트 수집 실패 (재시도 후에도 실패)\n상세: {error}")
+        sys.exit(1)
+
     yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y년 %m월 %d일")
 
     message = f"🔔 [멜론 일간차트 신규 진입 곡]\n기준일: {yesterday}\n\n"
