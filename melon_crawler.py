@@ -77,10 +77,39 @@ def fetch_chart_with_retry(url, max_attempts=4):
             time.sleep(10 * attempt)  # 10초, 20초, 30초 대기 후 재시도
     return None, last_error
 
+def fetch_new_entries_from_app_api():
+    """www.melon.com 연결이 막힐 때 쓰는 대체 경로.
+    멜론 앱이 쓰는 m2.melon.com JSON이라 호스트/IP가 달라 www 쪽 차단의 영향을 덜 받는다.
+    성공 시 신규 진입 목록, 실패 시 None."""
+    url = "https://m2.melon.com/m5/chart/top/daily/songChartList.json"
+    params = {"cpId": "IS40", "cpKey": "17LNM9", "appVer": "6.22.1"}
+    headers = {"User-Agent": get_random_user_agent(), "Accept": "application/json"}
+    try:
+        response = requests.get(url, params=params, headers=headers, timeout=(10, 30))
+        response.raise_for_status()
+        chart = response.json()["response"]["CHARTLIST"]
+    except Exception as e:
+        print(f"앱 API 대체 경로도 실패: {e}")
+        return None
+    if not chart:
+        return None
+    new_entries = []
+    for song in chart:
+        if song.get("RANKTYPE") == "NEW":
+            artists = ", ".join(a.get("ARTISTNAME", "") for a in song.get("ARTISTLIST", []))
+            new_entries.append(f"* {song.get('CURRANK', '?')}위 (NEW) : {song.get('SONGNAME', '(곡명 파싱 실패)')} - {artists}")
+    print(f"앱 API: 전체 {len(chart)}곡 중 신규 진입 {len(new_entries)}곡")
+    return new_entries
+
+
 def crawl_melon_new_entries():
     url = "https://www.melon.com/chart/day/index.htm"
     songs, error = fetch_chart_with_retry(url)
     if songs is None:
+        # www 연결 자체가 막힌 경우(러너 IP 차단 등) 다른 호스트의 앱 API로 우회
+        fallback_entries = fetch_new_entries_from_app_api()
+        if fallback_entries is not None:
+            return fallback_entries, None
         return None, error
 
     new_entries = []
