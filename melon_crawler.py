@@ -8,6 +8,7 @@ import time
 
 TELEGRAM_TOKEN = os.environ.get('TELEGRAM_TOKEN')
 TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
+SEND_FAILURE_ALERT = os.environ.get("SEND_FAILURE_ALERT", "true").lower() == "true"
 
 def send_telegram_message(text):
     """전송 성공 여부를 True/False로 반환. 실패 시 텔레그램 응답 본문을 로그에 남김."""
@@ -51,7 +52,7 @@ def is_new_entry(song):
         return True
     return False
 
-def fetch_chart_with_retry(url, max_attempts=4):
+def fetch_chart_with_retry(url, max_attempts=2):
     """멜론 차트 HTML을 재시도(백오프)하며 가져온다. 성공 시 (songs, None), 실패 시 (None, 에러문자열)."""
     last_error = "알 수 없는 오류"
     session = requests.Session()
@@ -74,7 +75,7 @@ def fetch_chart_with_retry(url, max_attempts=4):
             last_error = str(e)
         print(f"[시도 {attempt}/{max_attempts}] 실패: {last_error}")
         if attempt < max_attempts:
-            time.sleep(10 * attempt)  # 10초, 20초, 30초 대기 후 재시도
+            time.sleep(5 * attempt)  # 5초 대기 후 재시도
     return None, last_error
 
 def fetch_new_entries_from_app_api():
@@ -84,12 +85,21 @@ def fetch_new_entries_from_app_api():
     url = "https://m2.melon.com/m5/chart/top/daily/songChartList.json"
     params = {"cpId": "IS40", "cpKey": "17LNM9", "appVer": "6.22.1"}
     headers = {"User-Agent": get_random_user_agent(), "Accept": "application/json"}
-    try:
-        response = requests.get(url, params=params, headers=headers, timeout=(10, 30))
-        response.raise_for_status()
-        chart = response.json()["response"]["CHARTLIST"]
-    except Exception as e:
-        print(f"앱 API 대체 경로도 실패: {e}")
+    chart = None
+    last_error = "알 수 없는 오류"
+    for attempt in range(1, 3):
+        try:
+            response = requests.get(url, params=params, headers=headers, timeout=(10, 30))
+            response.raise_for_status()
+            chart = response.json()["response"]["CHARTLIST"]
+            break
+        except Exception as e:
+            last_error = str(e)
+            print(f"[앱 API 시도 {attempt}/2] 실패: {last_error}")
+            if attempt < 2:
+                time.sleep(5)
+    if chart is None:
+        print(f"앱 API 대체 경로도 실패: {last_error}")
         return None
     if not chart:
         return None
@@ -140,7 +150,10 @@ if __name__ == "__main__":
 
     if new_songs is None:
         # 재시도까지 모두 실패: 실패 알림을 보내고 Actions를 빨간불로 표시
-        send_telegram_message(f"⚠️ 멜론 차트 수집 실패 (재시도 후에도 실패)\n상세: {error}")
+        if SEND_FAILURE_ALERT:
+            send_telegram_message(f"⚠️ 멜론 차트 수집 실패 (재시도 후에도 실패)\n상세: {error}")
+        else:
+            print(f"실패 알림 생략(SEND_FAILURE_ALERT=false), 다음 재시도 job 대기. 상세: {error}")
         sys.exit(1)
 
     yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y년 %m월 %d일")
